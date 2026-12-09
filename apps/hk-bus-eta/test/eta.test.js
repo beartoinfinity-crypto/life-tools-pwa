@@ -150,6 +150,44 @@ describe('ETA read loop', () => {
     dom.window.close();
   });
 
+  it('caps concurrent ETA fetches on a stop detail with many routes', async () => {
+    const db = loadDb();
+    // Fan out one stop: 12 extra distinct route directions through k1.
+    for (let i = 0; i < 12; i++) {
+      db.routeList['zz' + i] = {
+        route: '9' + String(i).padStart(3, '0'),
+        co: ['kmb'],
+        bound: 'O',
+        orig: { zh: '起點' + i, en: 'Origin ' + i },
+        dest: { zh: '終點' + i, en: 'Dest ' + i },
+        serviceType: '1',
+        stops: { kmb: ['k1'] },
+      };
+    }
+    const dom = await createHarness(db);
+    const { stats, fn } = etaImpl(Date.now());
+    dom.window.__etaImplFn = fn;
+    const { window } = dom;
+    await openRoute(dom, '71A');
+    const card = searchCards(dom, '71A').find((c) => /\bco-kmb\b/.test(c.querySelector('.route-no').className));
+    expect(card).toBeTruthy();
+    card.dispatchEvent(new window.MouseEvent('click', { bubbles: true, cancelable: true }));
+    await new Promise((r) => setTimeout(r, 200)); // let the route's own ETA fill finish
+    await settle(dom);
+    stats.calls = 0;
+    stats.max = 0;
+
+    const stopCard = [...window.document.querySelectorAll('#detailContent .stop-card')]
+      .find((c) => c.querySelector('.zh').textContent.includes('富亨'));
+    expect(stopCard).toBeTruthy();
+    stopCard.dispatchEvent(new window.MouseEvent('click', { bubbles: true, cancelable: true }));
+    await new Promise((r) => setTimeout(r, 150));
+    await settle(dom);
+    expect(stats.calls).toBeGreaterThan(6);
+    expect(stats.max).toBeLessThanOrEqual(6);
+    dom.window.close();
+  });
+
   it('tightens auto-refresh to 10s while the next bus is close', async () => {
     vi.useFakeTimers();
     const now = Date.now();
@@ -340,6 +378,20 @@ describe('daily timetable', () => {
     await new Promise((r) => setTimeout(r, 60));
     await settle(dom);
     expect(dom.window.document.querySelector('.tt-wrap')).toBeNull();
+    dom.window.close();
+  });
+
+  it('keeps the selected direction across a language toggle', async () => {
+    const dom = await openKmb71a();
+    const { window } = dom;
+    const click = (el) => el.dispatchEvent(new window.MouseEvent('click', { bubbles: true, cancelable: true }));
+    click(window.document.querySelectorAll('.pill')[1]);
+    expect(window.document.querySelectorAll('.pill')[1].classList.contains('active')).toBe(true);
+    click(window.document.getElementById('langBtn'));
+    await settle(dom);
+    const pills = [...window.document.querySelectorAll('.pill')];
+    expect(pills).toHaveLength(2);
+    expect(pills[1].classList.contains('active')).toBe(true);
     dom.window.close();
   });
 

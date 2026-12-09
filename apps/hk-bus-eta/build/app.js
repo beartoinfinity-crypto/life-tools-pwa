@@ -145,7 +145,7 @@ function cycleEtaFormat() {
   localStorage.setItem("buseta-eta-fmt", state.etaFmt);
   renderFmtBtn();
   // Re-render every visible ETA chips from cache (no refetch).
-  document.querySelectorAll("[data-rowkey]").forEach((rowEl) => {
+  el.detailContent.querySelectorAll("[data-rowkey]").forEach((rowEl) => {
     const info = state.etaRows.get(rowEl.dataset.rowkey);
     if (!info || info.etas === null) return;
     const chips = rowEl.querySelector(".eta-chips");
@@ -154,13 +154,18 @@ function cycleEtaFormat() {
 }
 
 /* ---------------- IndexedDB cache ---------------- */
+let dbPromise = null;
 function openDB() {
-  return new Promise((resolve, reject) => {
+  if (dbPromise) return dbPromise;
+  dbPromise = new Promise((resolve, reject) => {
     const req = indexedDB.open("bus-eta-lite", 1);
-    req.onupgradeneeded = () => req.result.createObjectStore("kv");
+    req.onupgradeneeded = () => {
+      if (!req.result.objectStoreNames.contains("kv")) req.result.createObjectStore("kv");
+    };
     req.onsuccess = () => resolve(req.result);
     req.onerror = () => reject(req.error);
-  });
+  }).catch((e) => { dbPromise = null; throw e; });
+  return dbPromise;
 }
 async function idbGet(key) {
   try {
@@ -257,7 +262,7 @@ async function refreshDbIfStale() {
 }
 async function loadDb() {
   const [cachedDb, cachedTs] = await Promise.all([idbGet("db"), idbGet("ts")]);
-  if (cachedDb) {
+  if (cachedDb && cachedDb.routeList && cachedDb.stopList) {
     state.dbStatus = "ready";
     state.dbAt = cachedTs || 0;
     applyDb(cachedDb);
@@ -279,12 +284,16 @@ async function loadDb() {
   }
 }
 function applyDb(db) {
+  if (!db || !db.routeList || !db.stopList) return;
   applySupplements(db);
   state.db = db;
   buildIndexes();
   if (state.view === "detail" && state.detail) {
-    if (state.detail.kind === "route") openRoute(state.detail.routeNo, true, null, null, state.detail.ops);
-    else openStop(state.detail.stopId, true);
+    if (state.detail.kind === "route") {
+      openRoute(state.detail.routeNo, true, state.detail.from, null, state.detail.ops, state.detail.sel);
+    } else {
+      openStop(state.detail.stopId, true);
+    }
   } else {
     renderCurrentList();
   }
@@ -295,6 +304,7 @@ function buildIndexes() {
   const db = state.db;
   state.routeNoIndex.clear();
   state.stopIndex.clear();
+  if (!db || !db.routeList || !db.stopList) { state.uniqueStops = []; return; }
   for (const entry of Object.values(db.routeList)) {
     if (!entry || !entry.stops) continue;
     const no = String(entry.route).trim().toUpperCase();
@@ -341,9 +351,9 @@ function extractCode(name) {
 /* ---------------- helpers ---------------- */
 function stopEntry(ref) {
   const db = state.db;
-  let e = db.stopList[ref];
+  let e = db.stopList && db.stopList[ref];
   if (e && e.name) return e;
-  const m = db.stopMap[ref];
+  const m = db.stopMap && db.stopMap[ref];
   if (m) {
     for (const [co, id] of m) {
       const x = db.stopList[id];
@@ -407,11 +417,17 @@ function fmtEta(iso) {
   const mins = Math.floor((t.getTime() - Date.now()) / 60000);
   if (mins <= 1) return { main: T.arriving[state.lang], sub, soon: true };
   if (mins < 60) return { main: state.lang === "zh" ? mins + " 分" : mins + " min", sub, soon: false };
-  const h = Math.floor(mins / 60);
-  return { main: state.lang === "zh" ? h + " 小時" : h + " hr", sub, soon: false };
+  const h = Math.floor(mins / 60), rem = mins % 60;
+  const main = state.lang === "zh"
+    ? h + " 小時" + (rem ? " " + rem + " 分" : "")
+    : h + " hr" + (rem ? " " + rem + " min" : "");
+  return { main, sub, soon: false };
 }
 function chipsSig(etas) {
-  return etas.slice(0, 3).map((e) => fmtEta(e.eta).main).join("|");
+  return etas.slice(0, 3).map((e) => {
+    const f = fmtEta(e.eta);
+    return [f.main, f.sub, e.co].join("@");
+  }).join("|");
 }
 function chipBody(f) {
   if (state.etaFmt === "both") {
@@ -431,16 +447,6 @@ function chipsHTML(etas) {
     return `<span class="eta-chip${cls ? " " + cls : ""}${state.etaFmt === "both" ? " both" : ""}" title="${esc(e.rmk || e.dest)}">${chipBody(f)}${coHtml}</span>`;
   }).join("");
 }
-function expandedHTML(etas) {
-  if (!etas.length) return `<div class="e-row">${esc(T.noService[state.lang])}</div>`;
-  const multiCo = new Set(etas.map((e) => e.co)).size > 1;
-  return etas.map((e) => {
-    const f = fmtEta(e.eta);
-    const coHtml = multiCo ? `<span class="co-sm ${coBadgeClass(e.co)}">${esc(coTag(e.co))}</span> ` : "";
-    return `<div class="e-row"><span>${coHtml}${esc(e.dest)}${e.rmk ? ' <span class="rmk">' + esc(e.rmk) + "</span>" : ""}</span>` +
-      `<span class="et">${f.sub} · ${f.main}</span></div>`;
-  }).join("");
-}
 async function pool(items, worker, size = 6) {
   let i = 0;
   const out = new Array(items.length);
@@ -452,9 +458,6 @@ async function pool(items, worker, size = 6) {
   };
   await Promise.all(Array.from({ length: Math.min(size, items.length) }, run));
   return out;
-}
-function etaRace(rows) {
-  return pool(rows, (r) => etaFor(r.entry, r.co, r.seq));
 }
 
 /* ---------------- route grouping ---------------- */
@@ -488,7 +491,9 @@ function entryStopsCo(entry) {
 function groupByDirection(entries) {
   const map = new Map();
   for (const e of entries) {
-    const key = (e.orig.en || "") + "\u0001" + (e.dest.en || "");
+    const orig = (e.orig && (e.orig.en || e.orig.zh)) || "";
+    const dest = (e.dest && (e.dest.en || e.dest.zh)) || "";
+    const key = orig + "\u0001" + dest;
     if (!map.has(key)) map.set(key, { key, orig: e.orig, dest: e.dest, entries: [] });
     map.get(key).entries.push(e);
   }
@@ -605,16 +610,18 @@ function appendRouteRow(box, no, dir, scoped) {
 }
 
 /* ---------------- route detail ---------------- */
-function openRoute(no, silent, from, dir, ops) {
+function openRoute(no, silent, from, dir, ops, sel) {
   state.view = "detail";
   state.lastEtaAt = null;
   const groups = groupByDirection(scopedEntries(no, ops));
-  let sel = 0;
+  if (!groups.length) { state.detail = null; goHome(); return; }
+  let idx = 0;
   if (dir) {
     const i = groups.findIndex((g) => g.key === dir);
-    if (i >= 0) sel = i;
+    if (i >= 0) idx = i;
   }
-  state.detail = { kind: "route", routeNo: no, groups, sel, from: from || null, ops: ops || null };
+  if (typeof sel === "number" && sel >= 0 && sel < groups.length) idx = sel;
+  state.detail = { kind: "route", routeNo: no, groups, sel: idx, from: from || null, ops: ops || null };
   renderDetail();
   if (!silent) renderCurrentList();
 }
@@ -707,6 +714,11 @@ function timetableHTML() {
     </div>`;
 }
 function renderDetail() {
+  if (!state.detail || state.detail.kind !== "route" || !state.detail.groups || !state.detail.groups.length) {
+    goHome();
+    return;
+  }
+  state.detail.sel = Math.min(Math.max(0, state.detail.sel | 0), state.detail.groups.length - 1);
   const { sel, groups } = state.detail;
   const g = groups[sel];
   const e = pickEntry(g);
@@ -734,9 +746,8 @@ function renderDetail() {
     const f = state.detail.from;
     if (f && f.kind === "stop") {
       openStop(f.stopId, true, f.from || null);
-    } else if (f && f.kind === "route" && typeof f.sel === "number") {
-      state.detail = { kind: "route", routeNo: f.routeNo, groups: groupByDirection(scopedEntries(f.routeNo, f.ops)), sel: f.sel, from: f.from || null, ops: f.ops || null };
-      renderDetail();
+    } else if (f && f.kind === "route") {
+      openRoute(f.routeNo, true, f.from || null, null, f.ops || null, typeof f.sel === "number" ? f.sel : 0);
     } else {
       goHome();
     }
@@ -989,11 +1000,7 @@ function openStop(ref, silent, from) {
   el.detailTop.querySelector("#backBtn").addEventListener("click", () => {
     const f = state.detail.from;
     if (f && f.kind === "route") {
-      openRoute(f.routeNo, true, null, null, f.ops || null);
-      if (typeof f.sel === "number") {
-        state.detail.sel = f.sel;
-        renderDetail();
-      }
+      openRoute(f.routeNo, true, f.from || null, null, f.ops || null, typeof f.sel === "number" ? f.sel : 0);
     } else {
       goHome();
     }
@@ -1034,14 +1041,20 @@ function renderStopRows(rows) {
   const listEl = $("#detailContent .stop-list");
   listEl.innerHTML = "";
   const LIMIT = 20;
-  rows.slice(0, LIMIT).forEach((r) => appendStopRow(listEl, r));
+  // ETAs are fetched with the shared <=6 concurrency cap; before, every row
+  // (and every row behind "load more") fired its request at once.
+  const load = (batch) => {
+    const tasks = batch.map((r) => appendStopRow(listEl, r)).filter(Boolean);
+    return pool(tasks, (task) => task(), 6);
+  };
+  load(rows.slice(0, LIMIT));
   if (rows.length > LIMIT) {
     const more = document.createElement("button");
     more.className = "btn-more";
     more.textContent = T.moreRoutes[state.lang];
     more.addEventListener("click", () => {
       more.remove();
-      rows.slice(LIMIT).forEach((r) => appendStopRow(listEl, r));
+      load(rows.slice(LIMIT));
     });
     listEl.appendChild(more);
   }
@@ -1067,7 +1080,7 @@ function appendStopRow(listEl, r) {
   });
   listEl.appendChild(line);
   state.etaRows.set(rowkey, { etas: null });
-  etaFor(e, r.co, r.seq).then((etas) => {
+  return () => etaFor(e, r.co, r.seq).then((etas) => {
     state.etaRows.set(rowkey, { etas, entry: e, co: r.co, seq: r.seq });
     const sig = chipsSig(etas);
     if (sig !== line.dataset.chipSig) {
@@ -1082,7 +1095,7 @@ function appendStopRow(listEl, r) {
 /* ---------------- auto refresh / status ---------------- */
 function collectVisibleRows() {
   const rows = [];
-  document.querySelectorAll("[data-rowkey]").forEach((rowEl) => {
+  el.detailContent.querySelectorAll("[data-rowkey]").forEach((rowEl) => {
     const info = state.etaRows.get(rowEl.dataset.rowkey);
     if (!info || info.etas === null) return;
     if (info.entry) rows.push({ rowEl, ...info });
@@ -1156,7 +1169,7 @@ function startAutoRefresh() {
 }
 function nearestVisibleEtaMs() {
   let min = Infinity;
-  document.querySelectorAll("[data-rowkey]").forEach((rowEl) => {
+  el.detailContent.querySelectorAll("[data-rowkey]").forEach((rowEl) => {
     const info = state.etaRows.get(rowEl.dataset.rowkey);
     if (!info || !info.etas) return;
     for (const e of info.etas) {
@@ -1206,8 +1219,11 @@ function renderCurrentList() {
 }
 function applyLangToCurrent() {
   if (state.view === "detail") {
-    if (state.detail.kind === "route") openRoute(state.detail.routeNo, true, null, null, state.detail.ops);
-    else openStop(state.detail.stopId, true);
+    if (state.detail.kind === "route") {
+      openRoute(state.detail.routeNo, true, state.detail.from, null, state.detail.ops, state.detail.sel);
+    } else {
+      openStop(state.detail.stopId, true, state.detail.from);
+    }
   } else {
     renderCurrentList();
   }

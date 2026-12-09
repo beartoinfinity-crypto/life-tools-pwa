@@ -312,7 +312,7 @@ Other features:
   timetable) and never overrides data upstream already provides. Short routes (≤24 stops) render every stop on
   first paint; longer routes show the remaining count on **載入更多車站**.
 - **Offline-first** — route database cached in IndexedDB; offline banner + Retry-on-failure; service worker caches
-  the shell (`buseta-lite-v36`).
+  the shell (`buseta-lite-v37`).
 - **Loading skeletons & >=48px touch targets** — shimmer placeholders replace the blocking splash; buttons and rows
   sized for gloved/fumbling taps.
 - **EN/ZH** toggle; near-black UI in night mode with corrected chip/badge colours.

@@ -123,6 +123,23 @@ describe('lite route search grouping', () => {
     dom.window.close();
   });
 
+  it('keeps two directions apart when English names are missing', async () => {
+    const db = loadDb();
+    for (const e of Object.values(db.routeList)) {
+      if (String(e.route).trim().toUpperCase() !== '71A') continue;
+      if (e.orig) e.orig.en = '';
+      if (e.dest) e.dest.en = '';
+    }
+    const dom = await createHarness(db);
+    await searchRoute(dom, '71A');
+    const card = routeCards(dom, '71A').find((c) => /\bco-kmb\b/.test(c.querySelector('.route-no').className));
+    expect(card).toBeTruthy();
+    card.dispatchEvent(new dom.window.MouseEvent('click', { bubbles: true, cancelable: true }));
+    await new Promise((r) => setTimeout(r, 50));
+    expect(dom.window.document.querySelectorAll('#detailTop .pill')).toHaveLength(2);
+    dom.window.close();
+  });
+
   it('opens the 71A route detail when its search row is tapped', async () => {
     const dom = await createHarness(loadDb());
     await searchRoute(dom, '71A');
