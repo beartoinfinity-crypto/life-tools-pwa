@@ -40,22 +40,27 @@
       .replace(/"/g, '&quot;');
   }
 
+  // Hong Kong is a fixed UTC+8 (no DST), so shifting the epoch and reading UTC
+  // fields is exact and much cheaper than an Intl/locale round-trip per card.
+  var HK_OFFSET_MS = 8 * 60 * 60 * 1000;
+
   function fmtTime(iso) {
     if (!iso) return '';
-    var d = new Date(iso);
-    if (isNaN(d)) return '';
-    var hk = new Date(d.toLocaleString('en-US', { timeZone: 'Asia/Hong_Kong' }));
-    if (isNaN(hk)) return d.toISOString().slice(0, 16).replace('T', ' ');
-    var h = hk.getHours(), min = ('0' + hk.getMinutes()).slice(-2);
+    var t = new Date(iso).getTime();
+    if (isNaN(t)) return '';
+    var hk = new Date(t + HK_OFFSET_MS);
+    var h = hk.getUTCHours(), min = ('0' + hk.getUTCMinutes()).slice(-2);
     var ampm = h < 12 ? '上午' : '下午';
     var h12 = h % 12; if (h12 === 0) h12 = 12;
-    var m = hk.getMonth() + 1, day = hk.getDate();
+    var m = hk.getUTCMonth() + 1, day = hk.getUTCDate();
     return (m < 10 ? '0' + m : m) + '-' + (day < 10 ? '0' + day : day) + ' ' + ampm + ' ' + ('0' + h12).slice(-2) + ':' + min;
   }
 
   function fmtAgo(iso) {
     if (!iso) return '';
-    var s = Math.max(0, Math.floor((Date.now() - new Date(iso).getTime()) / 1000));
+    var t = new Date(iso).getTime();
+    if (isNaN(t)) return '';
+    var s = Math.max(0, Math.floor((Date.now() - t) / 1000));
     if (s < 60) return s + 's';
     if (s < 3600) return Math.floor(s / 60) + 'm';
     if (s < 86400) return Math.floor(s / 3600) + 'h';
@@ -136,15 +141,24 @@
     var long = short === a ? b : a;
     return short.length >= 2 && long.indexOf(short) !== -1;
   }
-  function catKey(n) { return chipPrefix(n); }
+
+  /** Cache the values every pairwise comparison needs (was O(n^2) re-parsing). */
+  function prepItem(n) {
+    n._t = new Date(n.posted_at).getTime();
+    n._loc = normLoc(n.location);
+    n._cat = chipPrefix(n);
+    return n;
+  }
+
   function sameIncident(a, b) {
-    if (!locMatches(normLoc(a.location), normLoc(b.location))) return false;
-    var ca = catKey(a), cb = catKey(b);
-    return ca === cb || ca === '其他' || cb === '其他';
+    if (!locMatches(a._loc, b._loc)) return false;
+    return a._cat === b._cat || a._cat === '其他' || b._cat === '其他';
   }
   function finalizeGroups(groups) {
     return groups.map(function (g) {
-      var rep = g.rep;
+      // Work on a copy: a group may adopt a favourite member's id, and mutating
+      // the raw item would corrupt the next view built from the same payload.
+      var rep = Object.assign({}, g.rep);
       var favId = null;
       g.members.forEach(function (m) { if (favs[m.id]) favId = m.id; });
       if (favId) rep.id = favId;
@@ -155,14 +169,15 @@
         if (!seen[s]) { seen[s] = 1; rep.srcs.push(s); }
       });
       rep._members = g.members;
+      rep._others = g.members.filter(function (m) { return m !== g.rep; });
       rep._search = ((rep.category || '') + ' ' + (rep.location || '') + ' ' +
         g.members.map(function (m) { return m.detail || ''; }).join(' ')).toLowerCase();
       return rep;
     });
   }
   function groupIncidents(items) {
-    var sorted = items.slice().sort(function (a, b) {
-      return new Date(b.posted_at).getTime() - new Date(a.posted_at).getTime();
+    var sorted = items.map(prepItem).sort(function (a, b) {
+      return b._t - a._t;
     });
     var groups = [];
     for (var i = 0; i < sorted.length; i++) {
@@ -170,10 +185,9 @@
       var placed = false;
       for (var g = 0; g < groups.length; g++) {
         var rep = groups[g].rep;
-        if (sameIncident(n, rep) &&
-            Math.abs(new Date(n.posted_at).getTime() - new Date(rep.posted_at).getTime()) <= MERGE_WINDOW_MS) {
+        if (sameIncident(n, rep) && Math.abs(n._t - rep._t) <= MERGE_WINDOW_MS) {
           groups[g].members.push(n);
-          if (new Date(n.posted_at).getTime() > new Date(rep.posted_at).getTime()) groups[g].rep = n;
+          if (n._t > rep._t) groups[g].rep = n;
           placed = true;
           break;
         }
@@ -191,13 +205,9 @@
   function buildView(items, now) {
     if (filterState.h !== '1h') return groupIncidents(items);
     now = now || Date.now();
-    var sorted = items.slice().sort(function (a, b) {
-      return new Date(b.posted_at).getTime() - new Date(a.posted_at).getTime();
-    });
     var recent = [], older = [], seen = {};
-    sorted.forEach(function (n) {
-      var t = new Date(n.posted_at).getTime();
-      if (!isNaN(t) && now - t <= MERGE_WINDOW_MS) {
+    items.map(prepItem).forEach(function (n) {
+      if (!isNaN(n._t) && now - n._t <= MERGE_WINDOW_MS) {
         if (seen[n.id]) return;
         seen[n.id] = 1;
         recent.push({ rep: n, members: [n] });
@@ -206,7 +216,7 @@
       }
     });
     return finalizeGroups(recent).concat(groupIncidents(older)).sort(function (a, b) {
-      return new Date(b.posted_at).getTime() - new Date(a.posted_at).getTime();
+      return b._t - a._t;
     });
   }
 
@@ -356,13 +366,10 @@
     var srcs = (n.srcs && n.srcs.length) ? n.srcs : (n.source ? [n.source] : []);
     var srcHtml = srcs.map(srcBadgeOf).join('');
     var extra = '';
-    if (n._members && n._members.length > 1) {
-      var others = n._members.filter(function (m) { return m.id !== n.id; });
-      if (others.length) {
-        extra = '<div class="ni-merged">' + others.map(function (m) {
-          return '<div class="ni-mrow">' + srcBadgeOf(m.source) + esc(m.detail) + '</div>';
-        }).join('') + '</div>';
-      }
+    if (n._others && n._others.length) {
+      extra = '<div class="ni-merged">' + n._others.map(function (m) {
+        return '<div class="ni-mrow">' + srcBadgeOf(m.source) + esc(m.detail) + '</div>';
+      }).join('') + '</div>';
     }
     var timeHtml = n.posted_at
       ? '<time datetime="' + esc(n.posted_at) + '">' + esc(fmtTime(n.posted_at)) + '</time>'
@@ -424,6 +431,7 @@
   }
 
   /** Active-incident summary line: counts of L3/L2/L1 among 最新情況 items. */
+  var summarySig = null;
   function renderSummary(items) {
     var band = document.getElementById('summaryBand');
     if (!band) return;
@@ -432,6 +440,9 @@
       var s = classify(n);
       if (s) c[s]++;
     });
+    var sig = c.l3 + '|' + c.l2 + '|' + c.l1;
+    if (sig === summarySig) return; // unchanged counts -> no DOM write
+    summarySig = sig;
     if (!(c.l3 + c.l2 + c.l1)) { band.hidden = true; band.innerHTML = ''; return; }
     var parts = [];
     if (c.l3) parts.push('<b class="sb-l3">' + c.l3 + ' 宗緊急</b>');
@@ -471,6 +482,12 @@
     try { return JSON.parse(localStorage.getItem(SNAP_KEY) || 'null'); } catch (e) { return null; }
   }
 
+  var lastSnapKey = null;
+  /** Cheap identity of a payload so an unchanged 30s poll doesn't rewrite localStorage. */
+  function snapKey(p) {
+    return ((p && p.lastRefresh) || '') + '|' + ((p && p.data && p.data.length) || 0);
+  }
+
   function showBanner(kind, ts) {
     var age = ts ? fmtAgo(ts) : '';
     if (kind === 'offline') {
@@ -485,15 +502,18 @@
 
   /** Serve the last good payload (or keep the DOM) when the fetch fails. */
   function serveFallback(reason) {
+    if (renderedOnce) {
+      // The in-memory list is at least as fresh as the snapshot: never roll back.
+      showBanner(reason, lastRefreshIso || '');
+      return;
+    }
     var snap = loadSnapshot();
     if (snap && snap.payload && snap.payload.data && snap.payload.data.length) {
       render(snap.payload);
       showBanner(reason, snap.payload.lastRefresh || (snap.t ? new Date(snap.t).toISOString() : ''));
-    } else if (!renderedOnce) {
+    } else {
       newsList.innerHTML = '<div class="news-empty">Failed to load traffic news.</div>';
       renderedOnce = true;
-      showBanner(reason, '');
-    } else {
       showBanner(reason, '');
     }
   }
@@ -504,11 +524,24 @@
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ limit: 50 }),
       cache: 'no-store'
-    }).then(function (r) { return r.json(); });
+    }).then(function (r) {
+      return r.json().catch(function () { return {}; }).then(function (body) {
+        // A 500 with { error } must reach the caller's catch (banner), not be
+        // treated as an empty-but-successful payload.
+        if (!r.ok || (body && body.error)) throw new Error((body && body.error) || ('HTTP ' + r.status));
+        return body;
+      });
+    });
   }
+
+  var loadSeq = 0;
+  var pollInFlight = false;
 
   function load(refresh) {
     if (!navigator.onLine) { serveFallback('offline'); return; }
+    if (!refresh && pollInFlight) return; // never stack background polls
+    pollInFlight = true;
+    var seq = ++loadSeq;
     refreshBtn.classList.add('spinning');
     // Fast first paint: boot and the auto-poll read the cached snapshot (POST
     // /news) which the server keeps <=60 s fresh (Render interval / Vercel SWR
@@ -527,15 +560,24 @@
         });
 
     p.then(function (payload) {
+        if (seq !== loadSeq) return; // superseded by a newer load
         // only overwrite the snapshot with real data (never with a hiccup)
-        if (payload && payload.data && payload.data.length) saveSnapshot(payload);
+        if (payload && payload.data && payload.data.length) {
+          var key = snapKey(payload);
+          if (key !== lastSnapKey) { saveSnapshot(payload); lastSnapKey = key; }
+        }
         hideBanner();
         render(payload);
       })
       .catch(function () {
+        if (seq !== loadSeq) return;
         serveFallback(navigator.onLine ? 'error' : 'offline');
       })
-      .finally(function () { refreshBtn.classList.remove('spinning'); });
+      .finally(function () {
+        if (seq !== loadSeq) return;
+        pollInFlight = false;
+        refreshBtn.classList.remove('spinning');
+      });
   }
 
   // ---- events ----
@@ -543,9 +585,11 @@
 
   searchInput.addEventListener('input', function () {
     filterState.q = searchInput.value;
-    writeUrl();
     if (searchT) clearTimeout(searchT);
-    searchT = setTimeout(function () { renderList(); }, 150);
+    searchT = setTimeout(function () {
+      writeUrl();
+      renderList();
+    }, 150);
   });
 
   chipRow.addEventListener('click', function (e) {
@@ -615,7 +659,7 @@
   }
 
   window.addEventListener('offline', function () {
-    showBanner('offline', '');
+    showBanner('offline', lastRefreshIso || '');
     if (!renderedOnce) serveFallback('offline');
   });
   window.addEventListener('online', function () { hideBanner(); load(false); });
@@ -624,23 +668,30 @@
   readUrl();
   searchInput.value = filterState.q;
   load(false);
-  // poll for fresh/updated news every 30s (server re-scrapes at most once/min)
-  setInterval(function () { if (navigator.onLine) load(false); }, 30 * 1000);
+  // poll for fresh/updated news every 30s (server re-scrapes at most once/min);
+  // a hidden tab does no work and catches up as soon as it is visible again
+  setInterval(function () {
+    if (document.hidden || !navigator.onLine) return;
+    load(false);
+  }, 30 * 1000);
+  document.addEventListener('visibilitychange', function () {
+    if (!document.hidden && navigator.onLine) load(false);
+  });
   // ticker: keep relative times (freshness line + per-card "Xm ago") current
   // between polls without rebuilding the DOM
   setInterval(function () {
-    if (!lastUpdate) return;
+    if (document.hidden || !lastUpdate) return;
     var items = lastItems;
     if (lastRefreshIso) {
       lastUpdate.textContent = 'updated ' + fmtAgo(lastRefreshIso) + ' (' + items.length + ' incidents)';
     }
+    var byId = {};
+    items.forEach(function (n) { byId[n.id] = n; });
     Array.prototype.forEach.call(newsList.querySelectorAll('.ni-rel'), function (el) {
       var card = el.closest('.news-item');
       if (!card) return;
-      var id = card.getAttribute('data-id');
-      for (var i = 0; i < items.length; i++) {
-        if (items[i].id === id) { el.textContent = fmtAgo(items[i].posted_at); break; }
-      }
+      var n = byId[card.getAttribute('data-id')];
+      if (n) el.textContent = fmtAgo(n.posted_at);
     });
   }, 15 * 1000);
 

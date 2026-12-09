@@ -21,11 +21,15 @@ const TRAFFIC_881903_URL = 'https://www.881903.com/news/traffic';
 function toHKISO(raw) {
   const m = String(raw || '').match(/(\d{4})年(\d{1,2})月(\d{1,2})日\s*(上午|下午)\s*(\d{1,2}):(\d{2})/);
   if (!m) return null;
+  const month = parseInt(m[2], 10);
+  const day = parseInt(m[3], 10);
   let h = parseInt(m[5], 10);
+  const min = parseInt(m[6], 10);
+  if (month < 1 || month > 12 || day < 1 || day > 31 || h > 23 || min > 59) return null;
   if (m[4] === '下午' && h < 12) h += 12;
   if (m[4] === '上午' && h === 12) h = 0;
   const pad = (n) => String(n).padStart(2, '0');
-  return `${m[1]}-${pad(m[2])}-${pad(m[3])}T${pad(h)}:${m[6]}:00+08:00`;
+  return `${m[1]}-${pad(month)}-${pad(day)}T${pad(h)}:${pad(min)}:00+08:00`;
 }
 
 /** Map of item id -> { lat, lng } from the inline script's collapse handlers. */
@@ -42,15 +46,27 @@ function extractCoords(html) {
   return map;
 }
 
+/** Decode HTML entities in one pass so "&amp;lt;" stays "&lt;" instead of "<". */
+function decodeEntities(s) {
+  const named = { amp: '&', lt: '<', gt: '>', quot: '"', apos: "'", nbsp: ' ' };
+  return String(s || '').replace(/&(#x[0-9a-f]+|#\d+|[a-z]+);/gi, (whole, ent) => {
+    if (ent[0] === '#') {
+      const hex = ent[1] === 'x' || ent[1] === 'X';
+      const cp = hex ? parseInt(ent.slice(2), 16) : parseInt(ent.slice(1), 10);
+      return cp > 0 && cp <= 0x10ffff ? String.fromCodePoint(cp) : whole;
+    }
+    const v = named[ent.toLowerCase()];
+    return v != null ? v : whole;
+  });
+}
+
 /** cell html -> plain text: <br> -> newline, tags stripped, per-line trimmed */
 function cellText(html) {
-  return String(html || '')
-    .replace(/<br\s*\/?>/gi, '\n')
-    .replace(/<[^>]+>/g, '')
-    .replace(/&nbsp;/g, ' ')
-    .replace(/&amp;/g, '&')
-    .replace(/&lt;/g, '<')
-    .replace(/&gt;/g, '>')
+  return decodeEntities(
+    String(html || '')
+      .replace(/<br\s*\/?>/gi, '\n')
+      .replace(/<[^>]+>/g, '')
+  )
     .split('\n')
     .map((l) => l.trim())
     .join('\n')
@@ -61,18 +77,18 @@ function cellText(html) {
 function parseRoutejamNews(html) {
   const coords = extractCoords(html);
   const items = [];
-  const reItem = /<div class="accordion-item">([\s\S]*?)(?=<div class="accordion-item">|<\/div>\s*<\/div>\s*<\/body>|<\/body>)/g;
+  const reItem = /<div class="[^"]*accordion-item[^"]*">([\s\S]*?)(?=<div class="[^"]*accordion-item[^"]*">|<\/div>\s*<\/div>\s*<\/body>|<\/body>)/g;
   let m;
   while ((m = reItem.exec(html))) {
     const chunk = m[1];
-    const idMatch = chunk.match(/<h2 class="accordion-header" id="([^"]+)"/);
+    const idMatch = chunk.match(/<h2[^>]*\bid="([^"]+)"/);
     if (!idMatch) continue;
     const id = idMatch[1];
 
-    const tabke = chunk.match(/<tabke>([\s\S]*?)<\/tabke>/);
+    const tabke = chunk.match(/<tabke[^>]*>([\s\S]*?)<\/tabke>/);
     if (!tabke) continue;
     const rows = [];
-    const reRow = /<tr><td>([\s\S]*?)<\/td><\/tr>/g;
+    const reRow = /<tr[^>]*>\s*<td[^>]*>([\s\S]*?)<\/td>\s*<\/tr>/g;
     let r;
     while ((r = reRow.exec(tabke[1]))) rows.push(cellText(r[1]));
     if (rows.length < 4) continue;
@@ -93,7 +109,7 @@ function parseRoutejamNews(html) {
     // row 4: detail + "資料來源: X" (may be followed by a footnote line, e.g. DS- items)
     let detail = rows[3];
     let source = 'routejam';
-    const sm = rows[3].match(/資料來源:\s*([^\n]+)/);
+    const sm = rows[3].match(/資料來源\s*[:：]\s*([^\n]+)/);
     if (sm) {
       source = sm[1].trim();
       detail = rows[3].slice(0, sm.index).replace(/\n+$/, '').trim();
@@ -119,29 +135,50 @@ function parseRoutejamNews(html) {
   return items;
 }
 
+/** Slice a balanced {...} JSON object starting at `start`, ignoring braces inside strings. */
+function sliceBalancedJson(html, start) {
+  let depth = 0, inStr = false, escaped = false;
+  for (let i = start; i < html.length; i++) {
+    const ch = html[i];
+    if (inStr) {
+      if (escaped) escaped = false;
+      else if (ch === '\\') escaped = true;
+      else if (ch === '"') inStr = false;
+      continue;
+    }
+    if (ch === '"') inStr = true;
+    else if (ch === '{') depth++;
+    else if (ch === '}') { depth--; if (depth === 0) return html.slice(start, i + 1); }
+  }
+  return null;
+}
+
+function asArray(v) { return Array.isArray(v) ? v : (v ? [v] : []); }
+
+/** Epoch seconds (or milliseconds) -> ISO; '' when missing/implausible. */
+function epochToISO(ts) {
+  const n = Number(ts);
+  if (!Number.isFinite(n) || n <= 0) return '';
+  const d = new Date(n > 1e12 ? n : n * 1000);
+  return isNaN(d.getTime()) ? '' : d.toISOString();
+}
+
 /** Parse 881903.com traffic news from Vue SPA inline JSON. */
 function parse881903TrafficNews(html) {
-  const marker = 'VueApp.main(';
-  const start = html.indexOf(marker);
-  if (start === -1) return [];
-  const jsonStart = start + marker.length;
-  let depth = 0, end = -1;
-  for (let i = jsonStart; i < html.length; i++) {
-    if (html[i] === '{') depth++;
-    else if (html[i] === '}') { depth--; if (depth === 0) { end = i + 1; break; } }
-  }
-  if (end === -1) return [];
+  const marker = /VueApp\.main\s*\(/.exec(html);
+  if (!marker) return [];
+  const json = sliceBalancedJson(html, marker.index + marker[0].length);
+  if (!json) return [];
   let data;
-  try { data = JSON.parse(html.slice(jsonStart, end)); } catch { return []; }
+  try { data = JSON.parse(json); } catch { return []; }
 
   const items = [];
+  const rb = data.traffic_roadblock || {};
   const sections = [
-    ...(data.traffic_info && data.traffic_info.content ? data.traffic_info.content : []),
-    ...[].concat(
-      data.traffic_roadblock && data.traffic_roadblock.past && data.traffic_roadblock.past.content || [],
-      data.traffic_roadblock && data.traffic_roadblock.today && data.traffic_roadblock.today.content || [],
-      data.traffic_roadblock && data.traffic_roadblock.future && data.traffic_roadblock.future.content || []
-    )
+    ...asArray(data.traffic_info && data.traffic_info.content),
+    ...asArray(rb.past && rb.past.content),
+    ...asArray(rb.today && rb.today.content),
+    ...asArray(rb.future && rb.future.content)
   ];
 
   for (const item of sections) {
@@ -166,9 +203,7 @@ function parse881903TrafficNews(html) {
       location = title;
     }
 
-    const postedAt = item.display_ts
-      ? new Date(item.display_ts * 1000).toISOString()
-      : '';
+    const postedAt = epochToISO(item.display_ts);
 
     items.push({
       id: '881903-' + item.item_id,

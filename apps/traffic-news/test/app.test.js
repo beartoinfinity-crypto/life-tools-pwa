@@ -178,6 +178,14 @@ describe('traffic-news app (v1.1)', () => {
     expect(window.document.getElementById('newsList').getAttribute('aria-live')).toBeNull();
   });
 
+  it('renders HK wall-clock time from an ISO timestamp (fixed UTC+8)', async () => {
+    const { window } = await boot({
+      items: [item({ id: 't1', posted_at: '2026-09-11T06:58:00.000Z' })],
+    });
+    const time = window.document.querySelector('.news-item[data-id="t1"] time');
+    expect(time.textContent).toBe('09-11 下午 02:58');
+  });
+
   // ---- expand / keyboard ----
 
   it('expands a card on click and collapses it again', async () => {
@@ -323,6 +331,22 @@ describe('traffic-news app (v1.1)', () => {
     expect(banner.hidden).toBe(false);
     expect(banner.textContent).toContain('Refresh failed');
     expect(window.document.querySelector('.news-empty')).toBeNull();
+  });
+
+  it('shows the failure banner when the server answers with an error', async () => {
+    const { window } = await boot();
+    window.fetch = vi.fn(async () => ({
+      ok: false,
+      status: 500,
+      json: async () => ({ error: 'boom' }),
+    }));
+    click(window, window.document.getElementById('refreshBtn'));
+    await flush();
+
+    expect(ids(window).length).toBe(5); // list is never wiped
+    const banner = window.document.getElementById('offlineBanner');
+    expect(banner.hidden).toBe(false);
+    expect(banner.textContent).toContain('Refresh failed');
   });
 
   it('keeps existing news when a refresh returns an empty payload', async () => {
@@ -638,6 +662,26 @@ describe('traffic-news v1.7: incident grouping, summary band, debounce, live reg
     await w2.close();
   });
 
+  it('skips the 30s poll while the tab is hidden and catches up when visible', async () => {
+    vi.useFakeTimers();
+    const dom = createHarness();
+    const { window } = dom;
+    await vi.advanceTimersByTimeAsync(5); // flush the initial fetch/render
+    const calls = window.fetch.mock.calls.length;
+
+    Object.defineProperty(window.document, 'hidden', { get: () => true, configurable: true });
+    await vi.advanceTimersByTimeAsync(30000);
+    expect(window.fetch).toHaveBeenCalledTimes(calls); // no poll, no ticker re-render
+
+    Object.defineProperty(window.document, 'hidden', { get: () => false, configurable: true });
+    window.document.dispatchEvent(new window.Event('visibilitychange'));
+    await vi.advanceTimersByTimeAsync(5);
+    expect(window.fetch.mock.calls.length).toBeGreaterThan(calls);
+
+    vi.useRealTimers();
+    dom.window.close();
+  });
+
   it('debounces the search input before re-rendering', async () => {
     const { window } = await boot();
     expect(ids(window).length).toBe(5);
@@ -731,6 +775,15 @@ describe('traffic-news v1.8: distinct cards for the last 1 hour (最近1小時)'
     const srcs = [...older[0].querySelectorAll('.ni-src')].map((s) => s.textContent);
     expect(srcs).toContain('Routejam');
     expect(srcs).toContain('881903');
+  });
+
+  it('does not corrupt raw items when a merged group adopts a favourite id', async () => {
+    const { window } = await boot({ items: recentPair(), seedFavs: ['h2'] });
+    expect(ids(window)).toEqual(['h2']); // merged card keeps the favourite's identity
+    click(window, window.document.querySelector('.chip[data-h="1h"]'));
+    const idList = ids(window);
+    expect(idList.length).toBe(2); // both raw items survive the regrouping
+    expect(new Set(idList).size).toBe(2);
   });
 
   it('toggling the 最近1小時 chip again restores the merged default view', async () => {

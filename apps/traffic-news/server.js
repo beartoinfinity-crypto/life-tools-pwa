@@ -1,5 +1,5 @@
 const express = require('express');
-const https = require('https');
+const path = require('path');
 const { createClient } = require('@supabase/supabase-js');
 
 const { parseRoutejamNews, parse881903TrafficNews, NEWS_URL, TRAFFIC_881903_URL } = require('./parser');
@@ -11,21 +11,63 @@ if (!SUPABASE_URL || !SUPABASE_KEY) {
 }
 const supabase = createClient(SUPABASE_URL, SUPABASE_KEY);
 
-function fetchUrl(url, timeout = 20000) {
-  return new Promise((resolve, reject) => {
-    const req = https.get(url, { headers: { 'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36' } }, (res) => {
-      let data = '';
-      res.setEncoding('utf8');
-      res.on('data', (chunk) => { data += chunk; });
-      res.on('end', () => resolve({ status: res.statusCode, data }));
+const MAX_HTML_BYTES = 5 * 1024 * 1024;
+
+/**
+ * Fetch a news page as text. Uses the platform fetch so redirects and
+ * content-encoding (gzip/br) are handled; aborts on a hard timeout and
+ * refuses runaway responses instead of buffering them forever.
+ */
+async function fetchUrl(url, timeout = 20000) {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), timeout);
+  if (timer.unref) timer.unref();
+  try {
+    const res = await fetch(url, {
+      headers: {
+        'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36',
+        'Accept': 'text/html,application/xhtml+xml'
+      },
+      redirect: 'follow',
+      signal: controller.signal
     });
-    req.on('error', reject);
-    req.setTimeout(timeout, () => { req.destroy(); reject(new Error('Timeout')); });
-  });
+    const len = Number(res.headers.get('content-length'));
+    if (len && len > MAX_HTML_BYTES) throw new Error(`response too large (${len} bytes)`);
+    const data = await res.text();
+    if (data.length > MAX_HTML_BYTES) throw new Error(`response too large (${data.length} chars)`);
+    return { status: res.status, data };
+  } catch (e) {
+    if (e && e.name === 'AbortError') throw new Error('Timeout');
+    throw e;
+  } finally {
+    clearTimeout(timer);
+  }
 }
 
-/** Scrape routejam + 881903 news and upsert into Supabase. Returns { fetched } */
-async function refreshTrafficNews() {
+function cleanText(v) {
+  return v == null ? null : String(v).replace(/\u0000/g, '').trim();
+}
+
+/** Valid DB row for a scraped item, or null when it would break the upsert. */
+function toRow(i) {
+  if (!i || !i.id) return null;
+  const posted = new Date(i.postedAt);
+  if (!i.postedAt || isNaN(posted.getTime())) return null;
+  const num = (v) => (typeof v === 'number' && isFinite(v) ? v : null);
+  return {
+    id: String(i.id),
+    posted_at: posted.toISOString(),
+    category: cleanText(i.category),
+    status: cleanText(i.status),
+    location: cleanText(i.location),
+    detail: cleanText(i.detail),
+    source: cleanText(i.source),
+    lat: num(i.lat),
+    lng: num(i.lng)
+  };
+}
+
+async function doRefreshTrafficNews() {
   // Scrape both sources in parallel
   const [routejamRes, traffic881903Res] = await Promise.allSettled([
     fetchUrl(NEWS_URL).then(({ status, data }) => {
@@ -47,17 +89,20 @@ async function refreshTrafficNews() {
   const allItems = [...routejamItems, ...traffic881903Items];
   if (!allItems.length) throw new Error('no news items parsed from any source');
 
-  const rows = allItems.map((i) => ({
-    id: i.id,
-    posted_at: i.postedAt,
-    category: i.category,
-    status: i.status,
-    location: i.location,
-    detail: i.detail,
-    source: i.source,
-    lat: i.lat,
-    lng: i.lng
-  }));
+  // One malformed item (e.g. an unparseable timestamp) must not fail the whole
+  // upsert, and a repeated id would make ON CONFLICT fail: keep the newest row.
+  const byId = new Map();
+  let skipped = 0;
+  for (const i of allItems) {
+    const row = toRow(i);
+    if (!row) { skipped++; continue; }
+    const prev = byId.get(row.id);
+    if (!prev || new Date(row.posted_at).getTime() > new Date(prev.posted_at).getTime()) byId.set(row.id, row);
+  }
+  const rows = [...byId.values()];
+  if (!rows.length) throw new Error('no usable news items parsed from any source');
+  if (skipped) console.log(`traffic news: skipped ${skipped} item(s) with missing id/time`);
+
   const { error } = await supabase.from('traffic_news').upsert(rows, { onConflict: 'id' });
   if (error) throw error;
 
@@ -65,38 +110,48 @@ async function refreshTrafficNews() {
     { key: 'trafficNewsLastRefresh', value: new Date().toISOString(), updated_at: new Date().toISOString() },
     { onConflict: 'key' }
   );
-  return { fetched: allItems.length };
+  return { fetched: rows.length };
 }
 
-/** Latest news straight from Supabase (no scraping). Only the last 12 hours. */
+let refreshInFlight = null;
+/** Scrape routejam + 881903 news and upsert into Supabase. Concurrent callers share one scrape. */
+function refreshTrafficNews() {
+  if (refreshInFlight) return refreshInFlight;
+  refreshInFlight = doRefreshTrafficNews().finally(() => { refreshInFlight = null; });
+  return refreshInFlight;
+}
+
+/** Latest news straight from Supabase (no scraping). Only the last 12 hours by default. */
 async function readTrafficNews({ limit = 30, status, hours = 12 } = {}) {
-  const since = new Date(Date.now() - hours * 60 * 60 * 1000).toISOString();
+  const h = Number(hours);
+  const windowHours = Number.isFinite(h) && h > 0 ? Math.min(h, 24 * 7) : 12;
+  const since = new Date(Date.now() - windowHours * 60 * 60 * 1000).toISOString();
+  const n = parseInt(limit, 10);
+  const max = Number.isFinite(n) && n > 0 ? Math.min(n, 100) : 30;
+
   let query = supabase
     .from('traffic_news')
-    .select('*')
+    .select('id, posted_at, category, status, location, detail, source')
     .gte('posted_at', since)
     .order('posted_at', { ascending: false })
     .order('id', { ascending: false })
-    .limit(Math.min(parseInt(limit) || 30, 100));
-  if (status) query = query.eq('status', status);
-  const { data, error } = await query;
-  if (error) throw error;
-  const lastRefresh = await supabase
-    .from('meta')
-    .select('value')
-    .eq('key', 'trafficNewsLastRefresh')
-    .single();
+    .limit(max);
+  if (status) query = query.eq('status', String(status).slice(0, 100));
+
+  // Two independent round-trips -> one wait.
+  const [news, meta] = await Promise.all([
+    query,
+    supabase.from('meta').select('value').eq('key', 'trafficNewsLastRefresh').maybeSingle()
+  ]);
+  if (news.error) throw news.error;
   return {
-    data: data || [],
-    lastRefresh: lastRefresh.data ? lastRefresh.data.value : null
+    data: news.data || [],
+    lastRefresh: meta.data ? meta.data.value : null
   };
 }
 
 const app = express();
 app.use(express.json());
-
-// Static PWA (mounted at /traffic-news/ by the hub)
-app.use(express.static(require('path').join(__dirname)));
 
 // Read the latest cached news (fast path, no scrape)
 app.post('/api/news', async (req, res) => {
@@ -120,9 +175,19 @@ app.post('/api/news/refresh', async (req, res) => {
   }
 });
 
-// SPA fallback
+// PWA shell + SPA fallback. Only the files the app actually needs are public:
+// parser.js/server.js/test fixtures must not be readable over HTTP.
+const PWA_FILES = new Set([
+  '/index.html', '/app.js', '/styles.css', '/manifest.json', '/sw.js',
+  '/icons/icon-192.png', '/icons/icon-512.png'
+]);
+const INDEX_FILE = path.join(__dirname, 'index.html');
+
 app.get('*', (req, res) => {
-  res.sendFile(require('path').join(__dirname, 'index.html'));
+  const p = req.path;
+  if (PWA_FILES.has(p)) return res.sendFile(path.join(__dirname, p.slice(1)));
+  if (p === '/' || !path.extname(p)) return res.sendFile(INDEX_FILE);
+  res.status(404).type('text/plain').send('Not found');
 });
 
 let ensurePromise = null;
@@ -134,16 +199,14 @@ function ensureTrafficNews() {
       ensurePromise = null; // retry on the next call
     });
   }
-  return { then: null } && ensurePromise || ensurePromise;
+  return ensurePromise;
 }
 
-let busyRefresh = null;
-/** Periodic re-scrape (standalone: scrape once, then every 60s, overlap-guarded; unref in servers with a ref-counting loop). */
+/** Periodic re-scrape; refreshTrafficNews() coalesces overlapping runs. */
 function scheduleTrafficNewsRefresh() {
-  if (busyRefresh) return;
-  busyRefresh = refreshTrafficNews().catch(function (e) {
+  refreshTrafficNews().catch(function (e) {
     console.log('traffic news periodic refresh failed:', e.message);
-  }).finally(function () { busyRefresh = null; });
+  });
 }
 
 scheduleTrafficNewsRefresh();
