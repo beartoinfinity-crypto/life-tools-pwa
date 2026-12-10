@@ -160,6 +160,37 @@
     }
   }
 
+  // Cached results older than this get one silent re-scrape on app open, so the
+  // list cannot sit months behind when nobody is on the page at draw time.
+  var STALE_REFRESH_MS = 60 * 60 * 1000;
+  var bgRefreshStarted = false;
+
+  async function backgroundRefresh() {
+    if (bgRefreshStarted) return;
+    bgRefreshStarted = true;
+    try {
+      var resp = await fetch(API_BASE + '/marksix/refresh', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ lastNDraw: PAGE_SIZE }),
+        cache: 'no-store'
+      });
+      if (!resp.ok) return;
+      var json = await resp.json();
+      var draws = json.data && json.data.lotteryDraws;
+      if (!draws || !draws.length) return;
+      drawSchedule = Array.isArray(json.drawSchedule) ? json.drawSchedule : drawSchedule;
+      if (allDraws[0] && String(draws[0].id) === String(allDraws[0].id)) {
+        tickCountdown(Date.now());
+        return;
+      }
+      renderInitial(draws, json.totalCached || draws.length, json.source || 'refreshed');
+      tickCountdown(Date.now());
+    } catch (e) {
+      // keep the cached view; the next open retries
+    }
+  }
+
   async function loadInitial(forceRefresh) {
     showLoading();
     refreshBtn.classList.add('spinning');
@@ -183,6 +214,9 @@
       drawSchedule = Array.isArray(json.drawSchedule) ? json.drawSchedule : [];
       tickCountdown(Date.now());
       lastRefreshDate = new Date();
+
+      var refreshedAt = json.lastRefresh ? new Date(json.lastRefresh).getTime() : NaN;
+      if (!forceRefresh && !(Date.now() - refreshedAt <= STALE_REFRESH_MS)) backgroundRefresh();
 
     } catch (err) {
       showError(err.message || 'Failed to load results');

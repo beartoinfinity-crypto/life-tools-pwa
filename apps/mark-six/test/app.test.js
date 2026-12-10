@@ -48,6 +48,7 @@ function createHarness({
   autoDismissMs = null,
   drawSchedule = [],
   seedHistory = null,
+  lastRefresh = new Date().toISOString(),
 } = {}) {
   const dom = new JSDOM(indexHtml, {
     url: 'https://example.test/mark-six/',
@@ -55,7 +56,7 @@ function createHarness({
     pretendToBeVisual: true,
   });
   const { window } = dom;
-  const state = { fail, draws, drawSchedule };
+  const state = { fail, draws, drawSchedule, lastRefresh };
 
   if (seedTickets) window.localStorage.setItem(TICKETS_KEY, JSON.stringify(seedTickets));
   if (seedHistory) window.localStorage.setItem(HISTORY_KEY, JSON.stringify(seedHistory));
@@ -77,7 +78,7 @@ function createHarness({
         source: 'database',
         totalCached: state.draws.length,
         returned: state.draws.length,
-        lastRefresh: new Date().toISOString(),
+        lastRefresh: state.lastRefresh,
         drawSchedule: state.drawSchedule.slice(),
       }),
     };
@@ -310,6 +311,21 @@ describe('mark-six app (v1.1)', () => {
     const historyCall = window.fetch.mock.calls.find((c) => String(c[0]).includes('/history'));
     expect(historyCall).toBeTruthy();
     expect(JSON.parse(historyCall[1].body).limit).toBe(100);
+  });
+
+  it('background-refreshes once when the cached results are stale', async () => {
+    const twoHoursAgo = new Date(Date.now() - 2 * 3600 * 1000).toISOString();
+    const { window } = await boot({ lastRefresh: twoHoursAgo });
+    const refreshes = () => window.fetch.mock.calls.filter((c) => String(c[0]).includes('/marksix/refresh')).length;
+    expect(refreshes()).toBe(1);
+    await flush();
+    expect(refreshes()).toBe(1); // one per page load, never a loop
+  });
+
+  it('does not re-scrape when the cached results are fresh', async () => {
+    const { window } = await boot();
+    const refreshes = () => window.fetch.mock.calls.filter((c) => String(c[0]).includes('/marksix/refresh')).length;
+    expect(refreshes()).toBe(0);
   });
 
   // ---- Feature 4: frequency & hot/cold analytics ----

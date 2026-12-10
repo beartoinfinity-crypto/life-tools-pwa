@@ -89,7 +89,7 @@ async function fetchGitHubData() {
   return [];
 }
 
-async function refreshData() {
+async function doRefreshData() {
   const before = await db.count();
   console.log(`Refresh start: ${before} draws in DB`);
 
@@ -144,6 +144,14 @@ async function refreshData() {
 
   console.log(`Refresh done: ${before} -> ${after} draws (+${after - before} new)`);
   return after;
+}
+
+let refreshInFlight = null;
+/** Scrape all sources and upsert. Concurrent callers share one run. */
+function refreshData() {
+  if (refreshInFlight) return refreshInFlight;
+  refreshInFlight = doRefreshData().finally(() => { refreshInFlight = null; });
+  return refreshInFlight;
 }
 
 function toISODraw(d) {
@@ -245,18 +253,34 @@ app.get('*', (req, res) => {
   res.sendFile(path.join(__dirname, 'index.html'));
 });
 
+const DB_MAX_AGE = 6 * 3600 * 1000;
+
 async function ensureInitialData() {
   try {
     const count = await db.count();
-    console.log(`Mark Six DB has ${count} draws (last refresh: ${await db.metaGet('lastRefresh') || 'never'})`);
+    const lastRefresh = await db.metaGet('lastRefresh');
+    console.log(`Mark Six DB has ${count} draws (last refresh: ${lastRefresh || 'never'})`);
 
-    // The draw calendar is independent of the results table, so fetch it on
-    // the first request regardless of whether draws already exist.
-    if (!(await db.metaGet('drawSchedule'))) {
+    // An existing DB used to be left alone forever, so a deployment could serve
+    // months-old draws indefinitely. Refresh in the background when stale
+    // (single-flight; a long-running host keeps the work alive).
+    const stale = !lastRefresh || Date.now() - new Date(lastRefresh).getTime() > DB_MAX_AGE;
+    if (count > 0 && stale) {
+      refreshData().catch((e) => console.log('Mark Six background refresh failed:', e.message));
+    }
+
+    // The draw calendar is independent of the results table, and the stored list
+    // runs out eventually: once it has no future dates the countdown (and its
+    // draw-time auto-refresh) goes dead, so re-fetch it when exhausted, not just
+    // when missing.
+    const scheduleRaw = await db.metaGet('drawSchedule');
+    let upcoming = [];
+    try { upcoming = scheduleRaw ? upcomingDrawDates(JSON.parse(scheduleRaw), Date.now(), 1) : []; } catch { upcoming = []; }
+    if (!upcoming.length) {
       const fixtures = await scrapeHKJCFixtures();
       if (fixtures.length > 0) {
         await db.metaSet('drawSchedule', JSON.stringify(fixtures));
-        console.log(`Draw schedule loaded: ${fixtures.length} dates`);
+        console.log(`Draw schedule refreshed: ${fixtures.length} dates`);
       }
     }
 
@@ -272,10 +296,20 @@ async function ensureInitialData() {
       } catch (e) {
         console.log('Initial build failed:', e.message);
       }
+      // The GitHub archive ends in the past: top the fresh DB up from the live
+      // sources immediately so a new deployment is current from day one.
+      await refreshData().catch((e) => console.log('Mark Six initial refresh failed:', e.message));
     }
   } catch (e) {
     console.log('Mark Six database check failed:', e.message);
   }
 }
 
-module.exports = { app, ensureInitialData };
+// Keep results warm on long-running hosts; on serverless the boot check and
+// the app's background refresh cover it.
+const refreshTimer = setInterval(() => {
+  refreshData().catch((e) => console.log('Mark Six periodic refresh failed:', e.message));
+}, DB_MAX_AGE);
+if (refreshTimer.unref) refreshTimer.unref();
+
+module.exports = { app, ensureInitialData, refreshData };

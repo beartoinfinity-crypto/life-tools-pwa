@@ -1,4 +1,4 @@
-var CACHE_NAME = 'mark-six-v16';
+var CACHE_NAME = 'mark-six-v17';
 var ASSETS = [
   './',
   './index.html',
@@ -22,7 +22,7 @@ self.addEventListener('activate', function (event) {
   event.waitUntil(
     caches.keys().then(function (keys) {
       return Promise.all(
-        keys.filter(function (k) { return k !== CACHE_NAME; }).map(function (k) { return caches.delete(k); })
+        keys.filter(function (k) { return k.indexOf('mark-six-') === 0 && k !== CACHE_NAME; }).map(function (k) { return caches.delete(k); })
       );
     })
   );
@@ -37,11 +37,18 @@ self.addEventListener('fetch', function (event) {
   if (url.pathname === '/mark-six/api/marksix' || url.pathname === '/mark-six/api/marksix/refresh' || url.pathname === '/mark-six/api/marksix/history') {
     event.respondWith(
       fetch(event.request).then(function (response) {
-        var cloned = response.clone();
-        caches.open(CACHE_NAME).then(function (cache) { cache.put(event.request, cloned); });
+        if (response && response.ok) {
+          var cloned = response.clone();
+          caches.open(CACHE_NAME).then(function (cache) { cache.put(event.request, cloned); });
+        }
         return response;
       }).catch(function () {
-        return caches.match(event.request);
+        return caches.match(event.request).then(function (cached) {
+          return cached || new Response('{"error":"offline"}', {
+            status: 503,
+            headers: { 'Content-Type': 'application/json' }
+          });
+        });
       })
     );
     return;
